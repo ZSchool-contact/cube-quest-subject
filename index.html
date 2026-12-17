@@ -1036,18 +1036,57 @@ const GOOD_TO_PASS=3, BAD_TO_DROP=2, MIN_AT_STATION=3;
    ונשען על ראיה דקה מדי. עכשיו כל תחנה מקבלת 3–4 שאלות, בשני הכיוונים. */
 const eligibleStations=(cfg,grade)=>cfg?cfg.stations.filter(st=>st.grade_from<=grade):[];
 
-function newThread(cfg,grade){
-  const st=eligibleStations(cfg,grade);
+/* ---------- מה כבר נלמד השנה (החלטת שני, 17.12.26) ----------
+   התחנה של הכיתה הנוכחית הייתה התקרה כאילו כל החומר שלה כבר נלמד. ילד/ה
+   בכיתה ג׳ שמשחק/ת בדצמבר קיבל/ה שאלה על נושא שנלמד באפריל, ונראה/תה כמי
+   שלא הגיע/ה לרמת כיתה ג׳. עכשיו:
+     · שאלה בכיתה הנוכחית נשאלת רק אם עבר **חצי מחלון הלימוד** של הנושא
+       שלה (`taught_wk`, מוזרק ב-build_game_core8.py מ-topics_master.csv).
+     · נשארו פחות משלוש שאלות כאלה → הכיתה הנוכחית **הופכת לבונוס**: התקרה
+       יורדת לכיתה הקודמת, והכיתה נפתחת רק דרך שאלת בונוס נכונה.
+   רק במתמטיקה יש חלון בתוך השנה. בעברית ובאנגלית אין `taught_wk` ולכן
+   שום דבר לא משתנה שם (החלטת שני).
+   שבוע הלימוד מוערך מהתאריך: השנה מתחילה ב-1 בספטמבר, ו-42 שבועות לוח
+   עד סוף יוני הם ~30 שבועות לימוד בתוכנית (חגים וחופשות). ביולי-אוגוסט
+   השנה נגמרה והכול נחשב נלמד. */
+function schoolWeek(d){
+  const m=d.getMonth();
+  if(m===6||m===7) return 99;
+  const y=m>=8?d.getFullYear():d.getFullYear()-1;
+  const days=(d-new Date(y,8,1))/864e5;
+  return Math.round((days/7*30/42+1)*10)/10;
+}
+const isTaught=(id,wk)=>{ const q=GAME_DATA.byId[id];
+  return !q||q.taught_wk==null||wk==null||q.taught_wk<=wk; };
+
+function newThread(cfg,grade,wk){
+  let st=eligibleStations(cfg,grade);
   if(!st.length) return null;              // אנגלית בכיתות א׳–ב׳: העולם נשמט
+  let deferred=null;                       // הכיתה הנוכחית שהפכה לבונוס
+  const own=st[st.length-1];
+  if(own.grade_from===grade&&own.question_ids.some(id=>!isTaught(id,wk))){
+    const ok=own.question_ids.filter(id=>isTaught(id,wk));
+    const later=own.question_ids.filter(id=>!isTaught(id,wk));
+    if(ok.length>=GOOD_TO_PASS)
+      st=st.slice(0,-1).concat([Object.assign({},own,{question_ids:ok,not_yet_taught:later})]);
+    else if(st.length>1){
+      /* כבונוס: מה שכבר נלמד קודם, ואחריו השאר — מי שענה/תה נכון על
+         הבונוס הוכיח/ה שהוא/היא מקדים/ה את הכיתה. */
+      deferred=Object.assign({},own,{question_ids:ok.concat(later),not_yet_taught:later});
+      st=st.slice(0,-1);
+    }
+  }
   /* התחנות שמעל כיתת הילד/ה נשמרות בצד. הן אינן בסולם הרגיל — הכניסה
      אליהן היא דרך שאלת הבונוס בלבד, ורק אם היא נענתה נכון. */
-  const above=cfg.stations.slice(st.length);
+  const above=cfg.stations.slice(st.length+(deferred?1:0));
+  if(deferred) above.unshift(deferred);
   /* תחנת הפתיחה: האחרונה שהילד/ה כבר **סיים/ה** ללמוד. לא הכיתה עצמה —
      כדי שהשאלה הראשונה תהיה כזו שאפשר לענות עליה. */
   let start=0;
   for(let i=0;i<st.length;i++) if(st[i].grade_to<grade) start=i;
   const chal=above[0]||null;                 // תחנת בונוס אחת מעל התקרה
   return {cfg,st,above,chalSt:chal,idx:start,startIdx:start,ceil:st.length-1,
+          grade_deferred:!!deferred,
           good:0,bad:0,failStreak:0,challenge:false,challengePassed:false,
           passed:new Set(),failed:new Set(),done:false,result:null,asked:0};
 }
@@ -1165,7 +1204,9 @@ function newProbe(cfg,grade){
 /* מסלול העולמות: לכל עולם שרשרת אחת, בסדר עברית → מתמטיקה → אנגלית, ועולם
    בונוס אחרון בלי שאלות. שרשרת שאין לה תוכן בכיתה הזאת (אנגלית בכיתות א׳–ב׳)
    מפילה את העולם שלה מהמסלול — הילד פשוט משחק 6 עולמות במקום 8. */
-function newSession(grade,subject){
+function newSession(grade,subject,wk){
+  /* שבוע הלימוד נקבע פעם אחת למפגש ונשמר — המשך ביום אחר לא יזיז את התקרה. */
+  if(wk==null) wk=schoolWeek(new Date());
   const stage=grade>=7?"middle":"elementary";
   /* מסלול אחד לשתי החטיבות: התחנות מסוננות ממילא לפי כיתת הילד/ה,
      ולכן אין צורך בשני מסלולים. */
@@ -1180,7 +1221,7 @@ function newSession(grade,subject){
     const i=s.w;
     if(!s.thread){ plan.push({w:i,thread:null,probe:null,subject:null,subjectHe:null}); return; }
     if(!(s.thread in byId)){
-      const T=newThread(threadById(s.thread),grade);
+      const T=newThread(threadById(s.thread),grade,wk);
       byId[s.thread]=T;                     // גם null נשמר: «אין תוכן בכיתה הזאת»
       if(T) threads.push(T);
     }
@@ -1190,7 +1231,7 @@ function newSession(grade,subject){
     plan.push({w:i,thread:s.thread,probe:s.probe||null,
                subject:T.cfg.subject,subjectHe:T.cfg.subject_he});
   });
-  session={grade,subject:subject||null,age:pickedAge,stage,startTs:Date.now(),asked:0,answers:[],diagnoses:[],results:[],
+  session={grade,subject:subject||null,school_week:wk,age:pickedAge,stage,startTs:Date.now(),asked:0,answers:[],diagnoses:[],results:[],
            used:new Set(),reportReady:false,threads,byId,plan,stars:0,starsTotal:plan.length,
            probe:null};
 }
@@ -1442,7 +1483,7 @@ function buildReport(){
     placement:buildPlacement(),          // ← הפלט לשיבוץ לקבוצות (ראו buildPlacement)
     /* השם נכנס לדוח עצמו (ולא רק לשורת students בענן) כדי שקובץ ה-JSON
        המיוצא יידע של מי הוא — make_reports.py קורא בדיוק את student.name. */
-    student:{name:authStudentName||null, age:session.age||null, grade:session.grade,
+    student:{name:authStudentName||null, age:session.age||null, grade:session.grade, school_week:session.school_week,
       grade_from_age:session.age?gradeFromAge(session.age):null,
       grade_source:(session.age&&gradeFromAge(session.age)!==session.grade)?"child_override":"age"},
     source:"cube-quest-game", finished:new Date().toISOString(),
@@ -1465,7 +1506,7 @@ function buildReport(){
       assessed:T.result.nodes.some(n=>n.measured), above_ceiling:T.result.above_ceiling,
       score:T.result.score, questions_asked:T.result.questions_asked,
       start_grade:T.st[T.startIdx].grade_to, start_tag:T.st[T.startIdx].tag,
-      start_level:null,
+      start_level:null, grade_deferred:!!T.grade_deferred,
       topics:T.result.nodes})),
     diagnosed_misconceptions:session.diagnoses};
 }
@@ -2000,7 +2041,7 @@ $("againBtn").onclick=()=>{
 const SAVE_KEY="cq_save_v2";
 function buildSaveObj(){
   return {
-    v:1, ts:Date.now(), age:session.age, grade:session.grade,
+    v:1, ts:Date.now(), age:session.age, grade:session.grade, schoolWk:session.school_week,
     subject:session.subject||undefined,               // רק בגרסת «מקצוע אחד»
     runId:authRunId||null,                            // מזהה השורה בענן, אם מחוברים
     studentId:authStudentId||null,                    // של מי השמירה הזאת (אחים באותו מכשיר)
@@ -2039,7 +2080,7 @@ function resumeSession(sv){
   pickedAge=sv.age||null; pickedGrade=sv.grade;
   authRunId=sv.runId||null;
   pickedSubject=sv.subject||null;
-  newSession(sv.grade,pickedSubject);
+  newSession(sv.grade,pickedSubject,sv.schoolWk);
   session.startTs=Date.now()-(sv.elapsed||0)*1000;
   session.asked=sv.asked||0;
   session.answers=sv.answers||[]; session.diagnoses=sv.diagnoses||[];
@@ -2489,15 +2530,12 @@ function renderQuestion(q){
      כל שאלות הפרופיל של מקצוע שהגיע לתקרה נצבעו כבונוס — והרמה שעליה הן
      נשענות לא הוצגה כלל (משוב משחק, שני). */
   const chal=qUI.mode==="thread"&&T.challenge;
-  /* התווית נעלמת רק כשהילד/ה נמצא/ת שתי כיתות או יותר מתחת לכיתתו/ה:
-     «כיתה א׳» על המסך של ילד בכיתה ה׳ אינו מידע אלא עקיצה. שלוש ולא
-     שתיים: כיתה אחת-שתיים מתחת עדיין נקראת כמשוב, לא כשיפוט. */
-  const deep=!!node&&!!session&&(session.grade-node.grade_to)>=3;
+  /* תגית הכיתה הוסרה מהכרטיס לגמרי (החלטת שני, 17.12.26): ילד/ה שירד/ה
+     בסולם רואה «כיתה א׳» וקורא/ת את זה כשיפוט, גם כשזו כיתה אחת מתחת.
+     הרמה נשארת ברשומת התשובה ובדוחות של ההורה והמלווה. */
   $("qChips").innerHTML=
     `<span class="qchip accent">🧊 ${cfg.emoji||""} ${cfg.name}</span>`+
-    (chal?`<span class="qchip">⭐ שאלת בונוס</span>`
-         :(deep||!node)?""
-         :`<span class="qchip">${node.tag}</span>`)+
+    (chal?`<span class="qchip">⭐ שאלת בונוס</span>`:"")+
     (qUI.mode==="probe"?`<span class="qchip">הצצה קטנה 👀</span>`:"")+
     (qUI.atBridge?`<span class="qchip">🌉 קובייה לגשר</span>`:"");
   /* תרגיל במאונך: המאגר נושא שלוש שורות מוכנות (a / b / קו), והן מצוירות
